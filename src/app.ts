@@ -8,6 +8,7 @@ import {
 } from './middleware/auth.js';
 import { createAdminRoutes } from './routes/admin.js';
 import { createAuthRoutes } from './routes/auth.js';
+import { createCommunityRoutes } from './routes/community.js';
 import { createFirmwareRoutes } from './routes/firmwares.js';
 
 export interface AppDependencies {
@@ -65,6 +66,14 @@ export function createApp(deps: AppDependencies): Hono<{ Variables: AuthVariable
   app.route(
     '/v1',
     createFirmwareRoutes({
+      dbCtx: deps.dbCtx,
+      storageDir: deps.env.STORAGE_DIR,
+    }),
+  );
+
+  app.route(
+    '/v1',
+    createCommunityRoutes({
       dbCtx: deps.dbCtx,
       storageDir: deps.env.STORAGE_DIR,
     }),

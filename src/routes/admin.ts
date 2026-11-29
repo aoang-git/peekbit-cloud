@@ -48,6 +48,11 @@ const PatchUserSchema = z.object({
   role: z.enum(['user', 'admin']).optional(),
 });
 
+const PatchCommunityItemSchema = z.object({
+  status: z.enum(['published', 'hidden']).optional(),
+  featured: z.boolean().optional(),
+});
+
 function writeAudit(
   dbCtx: DatabaseContext,
   actorId: number,
@@ -626,6 +631,157 @@ export function createAdminRoutes(deps: {
     return c.json({
       user: updated ? { ...updated, isBanned: updated.isBanned === 1 } : null,
     });
+  });
+
+  // ---------- 4. 社区内容管理（显示/隐藏、精选、删除） ----------
+
+  router.get('/community/items', (c) => {
+    const statusFilter = c.req.query('status')?.trim();
+    const typeFilter = c.req.query('type')?.trim();
+    const q = c.req.query('q')?.trim().toLowerCase();
+
+    const conditions = [];
+    if (statusFilter === 'published' || statusFilter === 'hidden') {
+      conditions.push(eq(schema.communityItems.status, statusFilter));
+    }
+    if (
+      typeFilter === 'theme' ||
+      typeFilter === 'font' ||
+      typeFilter === 'gif' ||
+      typeFilter === 'pack'
+    ) {
+      conditions.push(eq(schema.communityItems.type, typeFilter));
+    }
+
+    const baseQuery = deps.dbCtx.db
+      .select({
+        id: schema.communityItems.id,
+        type: schema.communityItems.type,
+        title: schema.communityItems.title,
+        desc: schema.communityItems.desc,
+        authorId: schema.communityItems.authorId,
+        user: schema.users.username,
+        boardScope: schema.communityItems.boardScope,
+        appScope: schema.communityItems.appScope,
+        payloadSha256: schema.communityItems.payloadSha256,
+        payloadSize: schema.communityItems.payloadSize,
+        likesCount: schema.communityItems.likesCount,
+        downloadsCount: schema.communityItems.downloadsCount,
+        featured: schema.communityItems.featured,
+        status: schema.communityItems.status,
+        createdAt: schema.communityItems.createdAt,
+        updatedAt: schema.communityItems.updatedAt,
+      })
+      .from(schema.communityItems)
+      .innerJoin(schema.users, eq(schema.communityItems.authorId, schema.users.id));
+
+    const rows = (
+      conditions.length > 0 ? baseQuery.where(and(...conditions)) : baseQuery
+    )
+      .orderBy(desc(schema.communityItems.createdAt))
+      .all();
+
+    const filtered = q
+      ? rows.filter((r) => `${r.title} ${r.desc} ${r.user}`.toLowerCase().includes(q))
+      : rows;
+
+    return c.json({
+      items: filtered.map((r) => ({
+        ...r,
+        featured: r.featured === 1,
+        payloadUrl: resolveBlobPaths(deps.storageDir, r.payloadSha256).publicUrlPath,
+      })),
+    });
+  });
+
+  router.patch('/community/items/:id', async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: 'INVALID_ID', message: '非法的作品 ID' }, 400);
+    }
+
+    const existing = deps.dbCtx.db
+      .select()
+      .from(schema.communityItems)
+      .where(eq(schema.communityItems.id, id))
+      .get();
+    if (!existing) {
+      return c.json({ error: 'NOT_FOUND', message: '作品不存在' }, 404);
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json({ error: 'INVALID_JSON', message: '请求体必须为 JSON' }, 400);
+    }
+
+    const parsed = PatchCommunityItemSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        { error: 'VALIDATION_ERROR', message: parsed.error.issues[0]?.message ?? '参数不合法' },
+        400,
+      );
+    }
+
+    const patch = parsed.data;
+    deps.dbCtx.db
+      .update(schema.communityItems)
+      .set({
+        status: patch.status ?? existing.status,
+        featured:
+          patch.featured === undefined ? existing.featured : patch.featured ? 1 : 0,
+        updatedAt: Date.now(),
+      })
+      .where(eq(schema.communityItems.id, id))
+      .run();
+
+    const admin = c.get('user')!;
+    writeAudit(deps.dbCtx, admin.id, 'community.moderate', 'community_item', String(id), patch);
+
+    const updated = deps.dbCtx.db
+      .select()
+      .from(schema.communityItems)
+      .where(eq(schema.communityItems.id, id))
+      .get();
+
+    return c.json({
+      item: updated
+        ? {
+            ...updated,
+            featured: updated.featured === 1,
+            payloadUrl: resolveBlobPaths(deps.storageDir, updated.payloadSha256).publicUrlPath,
+          }
+        : null,
+    });
+  });
+
+  router.delete('/community/items/:id', (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: 'INVALID_ID', message: '非法的作品 ID' }, 400);
+    }
+
+    const existing = deps.dbCtx.db
+      .select()
+      .from(schema.communityItems)
+      .where(eq(schema.communityItems.id, id))
+      .get();
+    if (!existing) {
+      return c.json({ error: 'NOT_FOUND', message: '作品不存在' }, 404);
+    }
+
+    deps.dbCtx.db
+      .delete(schema.communityItems)
+      .where(eq(schema.communityItems.id, id))
+      .run();
+
+    const admin = c.get('user')!;
+    writeAudit(deps.dbCtx, admin.id, 'community.delete', 'community_item', String(id), {
+      title: existing.title,
+    });
+
+    return c.json({ deleted: true, id });
   });
 
   return router;
