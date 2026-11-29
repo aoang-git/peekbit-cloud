@@ -1,0 +1,9 @@
+node_modules
+dist
+data
+storage
+.env
+.env.*
+.git
+coverage
+test
