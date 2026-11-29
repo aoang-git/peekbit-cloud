@@ -5,7 +5,7 @@
 ## 当前状态（2026-11-29）
 
 - **所处阶段**：M1 工程骨架与自动部署流水线搭建中。
-- **已完成选型**：`Node.js 22 LTS + TypeScript + Hono + Zod + SQLite (WAL) + Drizzle ORM`，GitHub **Private** 仓库 + GHCR 私有镜像拉取，宿主机 `caddy.service` 反向代理 `127.0.0.1:3000` 并直出 `/srv/peekbit/storage`。
+- **已完成选型**：`Node.js 22 LTS + TypeScript + Hono + Zod + SQLite (WAL) + Drizzle ORM`，GitHub **Public** 仓库 + GHCR 镜像自动拉取，宿主机 `caddy.service` 反向代理 `127.0.0.1:3000` 并直出 `/srv/peekbit/storage`。
 
 ## 后续里程碑
 

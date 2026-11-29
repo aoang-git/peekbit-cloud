@@ -1,6 +1,6 @@
 # peekbit-cloud
 
-PeekBit 平台的云端后端与部署仓库（**Private** 私有仓库），为 `peekbit-studio` 与 `peekbit-daemon` 提供官方 `.ufs2` 固件分发、解耦社区资源分享（主题 / 字库 / 媒体）及极简用户与后台管理能力。
+PeekBit 平台的云端后端与部署仓库（**Public** 仓库），为 `peekbit-studio` 与 `peekbit-daemon` 提供官方 `.ufs2` 固件分发、解耦社区资源分享（主题 / 字库 / 媒体）及极简用户与后台管理能力。
 
 ## 技术栈
 

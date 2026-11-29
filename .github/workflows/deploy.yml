@@ -61,12 +61,6 @@ jobs:
           ssh-keyscan -H "${{ secrets.DEPLOY_HOST }}" >> ~/.ssh/known_hosts
 
       - name: Sync compose and deploy on server
-        env:
-          GHCR_PULL_TOKEN: ${{ secrets.GHCR_PULL_TOKEN }}
-          GHCR_PULL_USER: ${{ github.actor }}
         run: |
           scp deploy/compose.yaml deploy/HERMES_RUNBOOK.md "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}:/srv/peekbit/"
-          if [ -n "$GHCR_PULL_TOKEN" ]; then
-            printf '%s\n' "$GHCR_PULL_TOKEN" | ssh "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" "docker login ghcr.io -u '$GHCR_PULL_USER' --password-stdin"
-          fi
           ssh "${{ secrets.DEPLOY_USER }}@${{ secrets.DEPLOY_HOST }}" "docker compose -f /srv/peekbit/compose.yaml pull api && docker compose -f /srv/peekbit/compose.yaml up -d --remove-orphans && docker image prune -f"
