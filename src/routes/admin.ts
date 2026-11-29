@@ -1,0 +1,632 @@
+import { and, asc, desc, eq, sql } from 'drizzle-orm';
+import { Hono } from 'hono';
+import { z } from 'zod';
+import type { DatabaseContext } from '../db/index.js';
+import * as schema from '../db/schema.js';
+import { requireAdmin, type AuthVariables } from '../middleware/auth.js';
+import { resolveBlobPaths, saveContentBlob } from '../services/storage.js';
+import { hashPassword } from '../services/password.js';
+import { getBoardSpec } from '../validators/boards.js';
+import { parseAndValidateUfs2 } from '../validators/ufs2.js';
+
+const MAX_UFS2_UPLOAD_BYTES = 1024 * 1024; // 1 MiB
+
+const CreateFirmwareAppSchema = z.object({
+  firmwareId: z
+    .string()
+    .trim()
+    .min(3)
+    .max(64)
+    .regex(/^[a-zA-Z0-9._-]+$/, 'firmwareId 仅支持字母、数字、点、下划线和连字符'),
+  boardId: z.string().trim().min(1),
+  appId: z.string().trim().min(1),
+  panelId: z.string().trim().min(1).max(64),
+  displayName: z.string().trim().min(1).max(80),
+  summary: z.string().trim().max(300).default(''),
+  sortOrder: z.number().int().min(0).max(1000).default(0),
+});
+
+const PatchFirmwareAppSchema = z.object({
+  panelId: z.string().trim().min(1).max(64).optional(),
+  displayName: z.string().trim().min(1).max(80).optional(),
+  summary: z.string().trim().max(300).optional(),
+  sortOrder: z.number().int().min(0).max(1000).optional(),
+  isActive: z.boolean().optional(),
+});
+
+const PatchFirmwareSchema = z.object({
+  channel: z.enum(['stable', 'beta']).optional(),
+  isLatest: z.boolean().optional(),
+  status: z.enum(['published', 'yanked']).optional(),
+  summary: z.string().trim().max(300).optional(),
+  releaseNotes: z.string().trim().max(4000).optional(),
+});
+
+const PatchUserSchema = z.object({
+  newPassword: z.string().min(6, '新密码至少 6 位').max(128).optional(),
+  isBanned: z.boolean().optional(),
+  role: z.enum(['user', 'admin']).optional(),
+});
+
+function writeAudit(
+  dbCtx: DatabaseContext,
+  actorId: number,
+  action: string,
+  targetType: string,
+  targetId: string,
+  meta: Record<string, unknown> = {},
+) {
+  dbCtx.db
+    .insert(schema.auditLogs)
+    .values({
+      actorId,
+      action,
+      targetType,
+      targetId,
+      metaJson: JSON.stringify(meta),
+      createdAt: Date.now(),
+    })
+    .run();
+}
+
+export function createAdminRoutes(deps: {
+  dbCtx: DatabaseContext;
+  storageDir: string;
+}): Hono<{ Variables: AuthVariables }> {
+  const router = new Hono<{ Variables: AuthVariables }>();
+  router.use('*', requireAdmin);
+
+  // ---------- 1. 硬件 × 功能固件 × 面板注册管理 ----------
+
+  router.get('/firmware-apps', (c) => {
+    const boardId = c.req.query('boardId')?.trim();
+    const items = boardId
+      ? deps.dbCtx.db
+          .select()
+          .from(schema.firmwareApps)
+          .where(eq(schema.firmwareApps.boardId, boardId))
+          .orderBy(asc(schema.firmwareApps.sortOrder), asc(schema.firmwareApps.firmwareId))
+          .all()
+      : deps.dbCtx.db
+          .select()
+          .from(schema.firmwareApps)
+          .orderBy(
+            asc(schema.firmwareApps.boardId),
+            asc(schema.firmwareApps.sortOrder),
+            asc(schema.firmwareApps.firmwareId),
+          )
+          .all();
+
+    return c.json({ items });
+  });
+
+  router.post('/firmware-apps', async (c) => {
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json({ error: 'INVALID_JSON', message: '请求体必须为 JSON' }, 400);
+    }
+
+    const parsed = CreateFirmwareAppSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        {
+          error: 'VALIDATION_ERROR',
+          message: parsed.error.issues[0]?.message ?? '参数不合法',
+        },
+        400,
+      );
+    }
+
+    const data = parsed.data;
+    const board = getBoardSpec(data.boardId);
+    if (!board) {
+      return c.json({ error: 'UNKNOWN_BOARD', message: `未知硬件型号: ${data.boardId}` }, 400);
+    }
+    if (!board.supportedApps.includes(data.appId)) {
+      return c.json(
+        {
+          error: 'UNSUPPORTED_APP',
+          message: `${board.displayName} 不支持固件形态 ${data.appId}`,
+        },
+        400,
+      );
+    }
+
+    const exists = deps.dbCtx.db
+      .select({ firmwareId: schema.firmwareApps.firmwareId })
+      .from(schema.firmwareApps)
+      .where(eq(schema.firmwareApps.firmwareId, data.firmwareId))
+      .get();
+    if (exists) {
+      return c.json({ error: 'DUPLICATE_FIRMWARE_APP', message: 'firmwareId 已存在' }, 409);
+    }
+
+    const now = Date.now();
+    deps.dbCtx.db
+      .insert(schema.firmwareApps)
+      .values({
+        firmwareId: data.firmwareId,
+        boardId: data.boardId,
+        appId: data.appId,
+        panelId: data.panelId,
+        displayName: data.displayName,
+        summary: data.summary,
+        sortOrder: data.sortOrder,
+        isActive: 1,
+        createdAt: now,
+      })
+      .run();
+
+    const admin = c.get('user')!;
+    writeAudit(deps.dbCtx, admin.id, 'firmware_app.create', 'firmware_app', data.firmwareId, {
+      boardId: data.boardId,
+      appId: data.appId,
+      panelId: data.panelId,
+    });
+
+    const created = deps.dbCtx.db
+      .select()
+      .from(schema.firmwareApps)
+      .where(eq(schema.firmwareApps.firmwareId, data.firmwareId))
+      .get();
+
+    return c.json({ item: created }, 201);
+  });
+
+  router.patch('/firmware-apps/:firmwareId', async (c) => {
+    const firmwareId = c.req.param('firmwareId');
+    const existing = deps.dbCtx.db
+      .select()
+      .from(schema.firmwareApps)
+      .where(eq(schema.firmwareApps.firmwareId, firmwareId))
+      .get();
+    if (!existing) {
+      return c.json({ error: 'NOT_FOUND', message: '固件形态不存在' }, 404);
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json({ error: 'INVALID_JSON', message: '请求体必须为 JSON' }, 400);
+    }
+
+    const parsed = PatchFirmwareAppSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        { error: 'VALIDATION_ERROR', message: parsed.error.issues[0]?.message ?? '参数不合法' },
+        400,
+      );
+    }
+
+    const patch = parsed.data;
+    deps.dbCtx.db
+      .update(schema.firmwareApps)
+      .set({
+        panelId: patch.panelId ?? existing.panelId,
+        displayName: patch.displayName ?? existing.displayName,
+        summary: patch.summary ?? existing.summary,
+        sortOrder: patch.sortOrder ?? existing.sortOrder,
+        isActive:
+          patch.isActive === undefined ? existing.isActive : patch.isActive ? 1 : 0,
+      })
+      .where(eq(schema.firmwareApps.firmwareId, firmwareId))
+      .run();
+
+    const admin = c.get('user')!;
+    writeAudit(deps.dbCtx, admin.id, 'firmware_app.update', 'firmware_app', firmwareId, patch);
+
+    const updated = deps.dbCtx.db
+      .select()
+      .from(schema.firmwareApps)
+      .where(eq(schema.firmwareApps.firmwareId, firmwareId))
+      .get();
+    return c.json({ item: updated });
+  });
+
+  // ---------- 2. .ufs2 固件版本发布与下架 ----------
+
+  router.get('/firmwares', (c) => {
+    const boardId = c.req.query('boardId')?.trim();
+    const firmwareId = c.req.query('firmwareId')?.trim();
+
+    const conditions = [];
+    if (boardId) conditions.push(eq(schema.firmwares.boardId, boardId));
+    if (firmwareId) conditions.push(eq(schema.firmwares.firmwareId, firmwareId));
+
+    const query = deps.dbCtx.db
+      .select({
+        id: schema.firmwares.id,
+        firmwareId: schema.firmwares.firmwareId,
+        boardId: schema.firmwares.boardId,
+        appId: schema.firmwares.appId,
+        panelId: schema.firmwareApps.panelId,
+        channel: schema.firmwares.channel,
+        version: schema.firmwares.version,
+        buildVer: schema.firmwares.buildVer,
+        securityVer: schema.firmwares.securityVer,
+        minBootVer: schema.firmwares.minBootVer,
+        series: schema.firmwares.series,
+        hardware: schema.firmwares.hardware,
+        layout: schema.firmwares.layout,
+        keyId: schema.firmwares.keyId,
+        imageLen: schema.firmwares.imageLen,
+        declaredImageLimit: schema.firmwares.declaredImageLimit,
+        fileSha256: schema.firmwares.fileSha256,
+        fileSize: schema.firmwares.fileSize,
+        summary: schema.firmwares.summary,
+        releaseNotes: schema.firmwares.releaseNotes,
+        isLatest: schema.firmwares.isLatest,
+        status: schema.firmwares.status,
+        createdAt: schema.firmwares.createdAt,
+      })
+      .from(schema.firmwares)
+      .innerJoin(
+        schema.firmwareApps,
+        eq(schema.firmwares.firmwareId, schema.firmwareApps.firmwareId),
+      );
+
+    const rows = (
+      conditions.length > 0 ? query.where(and(...conditions)) : query
+    )
+      .orderBy(desc(schema.firmwares.createdAt))
+      .all();
+
+    return c.json({
+      items: rows.map((row) => ({
+        ...row,
+        isLatest: row.isLatest === 1,
+        downloadUrl: resolveBlobPaths(deps.storageDir, row.fileSha256).publicUrlPath,
+      })),
+    });
+  });
+
+  router.post('/firmwares', async (c) => {
+    let form: FormData;
+    try {
+      form = await c.req.formData();
+    } catch {
+      return c.json(
+        { error: 'INVALID_MULTIPART', message: '请使用 multipart/form-data 上传 .ufs2 文件' },
+        400,
+      );
+    }
+
+    const file = form.get('file');
+    if (!(file instanceof File)) {
+      return c.json({ error: 'MISSING_FILE', message: '缺少 file 字段' }, 400);
+    }
+    if (file.size === 0 || file.size > MAX_UFS2_UPLOAD_BYTES) {
+      return c.json(
+        { error: 'INVALID_FILE_SIZE', message: '.ufs2 文件大小必须在 1 B ~ 1 MiB 之间' },
+        400,
+      );
+    }
+
+    const metaParsed = z
+      .object({
+        firmwareId: z.string().trim().min(1),
+        channel: z.enum(['stable', 'beta']).default('stable'),
+        version: z.string().trim().min(1).max(32),
+        summary: z.string().trim().max(300).default(''),
+        releaseNotes: z.string().trim().max(4000).default(''),
+        setLatest: z
+          .enum(['true', 'false'])
+          .default('true')
+          .transform((v) => v === 'true'),
+      })
+      .safeParse({
+        firmwareId: form.get('firmwareId'),
+        channel: form.get('channel') ?? 'stable',
+        version: form.get('version'),
+        summary: form.get('summary') ?? '',
+        releaseNotes: form.get('releaseNotes') ?? '',
+        setLatest: form.get('setLatest') ?? 'true',
+      });
+
+    if (!metaParsed.success) {
+      return c.json(
+        { error: 'VALIDATION_ERROR', message: metaParsed.error.issues[0]?.message ?? '参数不合法' },
+        400,
+      );
+    }
+
+    const meta = metaParsed.data;
+    const app = deps.dbCtx.db
+      .select()
+      .from(schema.firmwareApps)
+      .where(eq(schema.firmwareApps.firmwareId, meta.firmwareId))
+      .get();
+
+    if (!app) {
+      return c.json(
+        { error: 'UNKNOWN_FIRMWARE_APP', message: `未注册的 firmwareId: ${meta.firmwareId}` },
+        404,
+      );
+    }
+
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    let parsedUfs2;
+    try {
+      parsedUfs2 = parseAndValidateUfs2(bytes, app.boardId);
+    } catch (err) {
+      return c.json(
+        {
+          error: 'INVALID_UFS2',
+          message: err instanceof Error ? err.message : '.ufs2 校验失败',
+        },
+        400,
+      );
+    }
+
+    const stored = saveContentBlob(deps.storageDir, bytes);
+    const admin = c.get('user')!;
+    const now = Date.now();
+
+    const createdId = deps.dbCtx.sqlite.transaction(() => {
+      if (meta.setLatest) {
+        deps.dbCtx.db
+          .update(schema.firmwares)
+          .set({ isLatest: 0 })
+          .where(
+            and(
+              eq(schema.firmwares.firmwareId, app.firmwareId),
+              eq(schema.firmwares.channel, meta.channel),
+            ),
+          )
+          .run();
+      }
+
+      const insertRes = deps.dbCtx.db
+        .insert(schema.firmwares)
+        .values({
+          firmwareId: app.firmwareId,
+          boardId: app.boardId,
+          appId: app.appId,
+          channel: meta.channel,
+          version: meta.version,
+          buildVer: parsedUfs2.buildVer,
+          securityVer: parsedUfs2.securityVer,
+          minBootVer: parsedUfs2.minBootVer,
+          series: parsedUfs2.series,
+          hardware: parsedUfs2.hardware,
+          layout: parsedUfs2.layout,
+          keyId: parsedUfs2.keyId,
+          imageLen: parsedUfs2.imageLen,
+          declaredImageLimit: parsedUfs2.declaredImageLimit,
+          fileSha256: stored.sha256,
+          fileSize: stored.size,
+          summary: meta.summary,
+          releaseNotes: meta.releaseNotes,
+          isLatest: meta.setLatest ? 1 : 0,
+          status: 'published',
+          publishedBy: admin.id,
+          createdAt: now,
+        })
+        .run();
+
+      const id = Number(insertRes.lastInsertRowid);
+      writeAudit(deps.dbCtx, admin.id, 'firmware.publish', 'firmware', String(id), {
+        firmwareId: app.firmwareId,
+        boardId: app.boardId,
+        version: meta.version,
+        channel: meta.channel,
+        sha256: stored.sha256,
+      });
+      return id;
+    })();
+
+    const created = deps.dbCtx.db
+      .select()
+      .from(schema.firmwares)
+      .where(eq(schema.firmwares.id, createdId))
+      .get();
+
+    return c.json(
+      {
+        item: {
+          ...created,
+          isLatest: created?.isLatest === 1,
+          downloadUrl: stored.publicUrlPath,
+        },
+      },
+      201,
+    );
+  });
+
+  router.patch('/firmwares/:id', async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: 'INVALID_ID', message: '非法的固件 ID' }, 400);
+    }
+
+    const existing = deps.dbCtx.db
+      .select()
+      .from(schema.firmwares)
+      .where(eq(schema.firmwares.id, id))
+      .get();
+    if (!existing) {
+      return c.json({ error: 'NOT_FOUND', message: '固件记录不存在' }, 404);
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json({ error: 'INVALID_JSON', message: '请求体必须为 JSON' }, 400);
+    }
+
+    const parsed = PatchFirmwareSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        { error: 'VALIDATION_ERROR', message: parsed.error.issues[0]?.message ?? '参数不合法' },
+        400,
+      );
+    }
+
+    const patch = parsed.data;
+    const nextChannel = patch.channel ?? existing.channel;
+    const nextStatus = patch.status ?? existing.status;
+    const nextIsLatest =
+      nextStatus === 'yanked'
+        ? 0
+        : patch.isLatest === undefined
+          ? existing.isLatest
+          : patch.isLatest
+            ? 1
+            : 0;
+
+    const admin = c.get('user')!;
+    deps.dbCtx.sqlite.transaction(() => {
+      if (nextIsLatest === 1) {
+        deps.dbCtx.db
+          .update(schema.firmwares)
+          .set({ isLatest: 0 })
+          .where(
+            and(
+              eq(schema.firmwares.firmwareId, existing.firmwareId),
+              eq(schema.firmwares.channel, nextChannel),
+            ),
+          )
+          .run();
+      }
+
+      deps.dbCtx.db
+        .update(schema.firmwares)
+        .set({
+          channel: nextChannel,
+          status: nextStatus,
+          isLatest: nextIsLatest,
+          summary: patch.summary ?? existing.summary,
+          releaseNotes: patch.releaseNotes ?? existing.releaseNotes,
+        })
+        .where(eq(schema.firmwares.id, id))
+        .run();
+
+      writeAudit(deps.dbCtx, admin.id, 'firmware.update', 'firmware', String(id), patch);
+    })();
+
+    const updated = deps.dbCtx.db
+      .select()
+      .from(schema.firmwares)
+      .where(eq(schema.firmwares.id, id))
+      .get();
+
+    return c.json({
+      item: updated
+        ? {
+            ...updated,
+            isLatest: updated.isLatest === 1,
+            downloadUrl: resolveBlobPaths(deps.storageDir, updated.fileSha256).publicUrlPath,
+          }
+        : null,
+    });
+  });
+
+  // ---------- 3. 极简用户管理（列表、改密、封禁） ----------
+
+  router.get('/users', (c) => {
+    const rows = deps.dbCtx.db
+      .select({
+        id: schema.users.id,
+        username: schema.users.username,
+        role: schema.users.role,
+        isBanned: schema.users.isBanned,
+        createdAt: schema.users.createdAt,
+        lastLoginAt: schema.users.lastLoginAt,
+        itemsCount: sql<number>`(SELECT COUNT(*) FROM community_items WHERE community_items.author_id = users.id)`,
+      })
+      .from(schema.users)
+      .orderBy(desc(schema.users.createdAt))
+      .all();
+
+    return c.json({
+      items: rows.map((u) => ({
+        ...u,
+        isBanned: u.isBanned === 1,
+      })),
+    });
+  });
+
+  router.patch('/users/:id', async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: 'INVALID_ID', message: '非法的用户 ID' }, 400);
+    }
+
+    const target = deps.dbCtx.db
+      .select()
+      .from(schema.users)
+      .where(eq(schema.users.id, id))
+      .get();
+    if (!target) {
+      return c.json({ error: 'NOT_FOUND', message: '用户不存在' }, 404);
+    }
+
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json({ error: 'INVALID_JSON', message: '请求体必须为 JSON' }, 400);
+    }
+
+    const parsed = PatchUserSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json(
+        { error: 'VALIDATION_ERROR', message: parsed.error.issues[0]?.message ?? '参数不合法' },
+        400,
+      );
+    }
+
+    const admin = c.get('user')!;
+    const patch = parsed.data;
+    if (target.id === admin.id && (patch.isBanned === true || patch.role === 'user')) {
+      return c.json(
+        { error: 'SELF_LOCKOUT', message: '不可封禁或降级当前登录管理员自己' },
+        400,
+      );
+    }
+
+    const nextPasswordHash = patch.newPassword
+      ? await hashPassword(patch.newPassword)
+      : target.passwordHash;
+
+    deps.dbCtx.db
+      .update(schema.users)
+      .set({
+        passwordHash: nextPasswordHash,
+        isBanned:
+          patch.isBanned === undefined ? target.isBanned : patch.isBanned ? 1 : 0,
+        role: patch.role ?? target.role,
+      })
+      .where(eq(schema.users.id, id))
+      .run();
+
+    writeAudit(deps.dbCtx, admin.id, 'user.update', 'user', String(id), {
+      passwordChanged: Boolean(patch.newPassword),
+      isBanned: patch.isBanned,
+      role: patch.role,
+    });
+
+    const updated = deps.dbCtx.db
+      .select({
+        id: schema.users.id,
+        username: schema.users.username,
+        role: schema.users.role,
+        isBanned: schema.users.isBanned,
+        createdAt: schema.users.createdAt,
+        lastLoginAt: schema.users.lastLoginAt,
+      })
+      .from(schema.users)
+      .where(eq(schema.users.id, id))
+      .get();
+
+    return c.json({
+      user: updated ? { ...updated, isBanned: updated.isBanned === 1 } : null,
+    });
+  });
+
+  return router;
+}
