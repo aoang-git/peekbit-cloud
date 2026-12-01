@@ -10,6 +10,18 @@ import { getBoardSpec } from '../validators/boards.js';
 import { parseAndValidateUfs2 } from '../validators/ufs2.js';
 
 const MAX_UFS2_UPLOAD_BYTES = 1024 * 1024; // 1 MiB
+const MAX_DOWNLOAD_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB
+
+function sanitizeDownloadFileName(raw: string): string {
+  const base = raw.trim().replace(/^.*[/\\]/, '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
+  return base.slice(0, 160);
+}
+
+const PatchDownloadFileSchema = z.object({
+  fileName: z.string().trim().min(1).max(160).optional(),
+  description: z.string().trim().max(300).optional(),
+  sortOrder: z.number().int().min(0).max(1000).optional(),
+});
 
 const CreateFirmwareAppSchema = z.object({
   firmwareId: z
@@ -779,6 +791,250 @@ export function createAdminRoutes(deps: {
     const admin = c.get('user')!;
     writeAudit(deps.dbCtx, admin.id, 'community.delete', 'community_item', String(id), {
       title: existing.title,
+    });
+
+    return c.json({ deleted: true, id });
+  });
+
+  // ---------- 5. 资源下载文件管理（上传 / 更新 / 删除） ----------
+
+  router.get('/downloads', (c) => {
+    const rows = deps.dbCtx.db
+      .select()
+      .from(schema.downloadFiles)
+      .orderBy(asc(schema.downloadFiles.sortOrder), desc(schema.downloadFiles.createdAt))
+      .all();
+
+    const items = rows.map((row) => ({
+      ...row,
+      downloadUrl: resolveBlobPaths(deps.storageDir, row.fileSha256).publicUrlPath,
+      directDownloadPath: `/v1/downloads/${row.id}/download`,
+    }));
+
+    return c.json({ items });
+  });
+
+  router.post('/downloads', async (c) => {
+    let formData: FormData;
+    try {
+      formData = await c.req.formData();
+    } catch {
+      return c.json(
+        { error: 'INVALID_FORM', message: '请使用 multipart/form-data 上传资源文件' },
+        400,
+      );
+    }
+
+    const fileEntry = formData.get('file');
+    if (!(fileEntry instanceof File)) {
+      return c.json({ error: 'FILE_REQUIRED', message: '请选择要上传的资源文件' }, 400);
+    }
+    if (fileEntry.size <= 0) {
+      return c.json({ error: 'EMPTY_FILE', message: '上传文件不能为空' }, 400);
+    }
+    if (fileEntry.size > MAX_DOWNLOAD_UPLOAD_BYTES) {
+      return c.json(
+        { error: 'FILE_TOO_LARGE', message: '单文件大小不能超过 50 MB' },
+        413,
+      );
+    }
+
+    const customName = String(formData.get('fileName') ?? '').trim();
+    const fileName = sanitizeDownloadFileName(customName || fileEntry.name || 'resource.bin');
+    if (!fileName) {
+      return c.json({ error: 'INVALID_FILENAME', message: '文件名无效' }, 400);
+    }
+
+    const description = String(formData.get('description') ?? '').trim().slice(0, 300);
+    const sortOrderRaw = Number(formData.get('sortOrder') ?? 0);
+    const sortOrder =
+      Number.isInteger(sortOrderRaw) && sortOrderRaw >= 0 && sortOrderRaw <= 1000
+        ? sortOrderRaw
+        : 0;
+
+    const bytes = new Uint8Array(await fileEntry.arrayBuffer());
+    const stored = saveContentBlob(deps.storageDir, bytes);
+    const admin = c.get('user')!;
+    const now = Date.now();
+
+    const inserted = deps.dbCtx.db
+      .insert(schema.downloadFiles)
+      .values({
+        fileName,
+        description,
+        mimeType: fileEntry.type || 'application/octet-stream',
+        fileSha256: stored.sha256,
+        fileSize: stored.size,
+        downloadsCount: 0,
+        sortOrder,
+        uploadedBy: admin.id,
+        createdAt: now,
+        updatedAt: now,
+      })
+      .returning()
+      .get();
+
+    writeAudit(deps.dbCtx, admin.id, 'download.upload', 'download_file', String(inserted.id), {
+      fileName: inserted.fileName,
+      fileSize: inserted.fileSize,
+    });
+
+    return c.json(
+      {
+        item: {
+          ...inserted,
+          downloadUrl: stored.publicUrlPath,
+          directDownloadPath: `/v1/downloads/${inserted.id}/download`,
+        },
+      },
+      201,
+    );
+  });
+
+  router.patch('/downloads/:id', async (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: 'INVALID_ID', message: '非法的资源文件 ID' }, 400);
+    }
+
+    const existing = deps.dbCtx.db
+      .select()
+      .from(schema.downloadFiles)
+      .where(eq(schema.downloadFiles.id, id))
+      .get();
+    if (!existing) {
+      return c.json({ error: 'NOT_FOUND', message: '资源文件不存在' }, 404);
+    }
+
+    const contentType = c.req.header('content-type') ?? '';
+    const updates: Partial<typeof schema.downloadFiles.$inferInsert> = {
+      updatedAt: Date.now(),
+    };
+
+    if (contentType.includes('multipart/form-data')) {
+      let formData: FormData;
+      try {
+        formData = await c.req.formData();
+      } catch {
+        return c.json({ error: 'INVALID_FORM', message: '表单解析失败' }, 400);
+      }
+
+      const fileEntry = formData.get('file');
+      if (fileEntry instanceof File && fileEntry.size > 0) {
+        if (fileEntry.size > MAX_DOWNLOAD_UPLOAD_BYTES) {
+          return c.json(
+            { error: 'FILE_TOO_LARGE', message: '单文件大小不能超过 50 MB' },
+            413,
+          );
+        }
+        const bytes = new Uint8Array(await fileEntry.arrayBuffer());
+        const stored = saveContentBlob(deps.storageDir, bytes);
+        updates.fileSha256 = stored.sha256;
+        updates.fileSize = stored.size;
+        updates.mimeType = fileEntry.type || 'application/octet-stream';
+        if (!formData.has('fileName') && fileEntry.name) {
+          const clean = sanitizeDownloadFileName(fileEntry.name);
+          if (clean) updates.fileName = clean;
+        }
+      }
+
+      if (formData.has('fileName')) {
+        const clean = sanitizeDownloadFileName(String(formData.get('fileName') ?? ''));
+        if (!clean) {
+          return c.json({ error: 'INVALID_FILENAME', message: '文件名不能为空' }, 400);
+        }
+        updates.fileName = clean;
+      }
+      if (formData.has('description')) {
+        updates.description = String(formData.get('description') ?? '').trim().slice(0, 300);
+      }
+      if (formData.has('sortOrder')) {
+        const s = Number(formData.get('sortOrder'));
+        if (Number.isInteger(s) && s >= 0 && s <= 1000) {
+          updates.sortOrder = s;
+        }
+      }
+    } else {
+      let rawBody: unknown;
+      try {
+        rawBody = await c.req.json();
+      } catch {
+        return c.json({ error: 'INVALID_JSON', message: '请求体必须为 JSON' }, 400);
+      }
+      const parsed = PatchDownloadFileSchema.safeParse(rawBody);
+      if (!parsed.success) {
+        return c.json(
+          {
+            error: 'VALIDATION_ERROR',
+            message: parsed.error.issues[0]?.message ?? '参数不合法',
+          },
+          400,
+        );
+      }
+      if (parsed.data.fileName !== undefined) {
+        const clean = sanitizeDownloadFileName(parsed.data.fileName);
+        if (!clean) {
+          return c.json({ error: 'INVALID_FILENAME', message: '文件名无效' }, 400);
+        }
+        updates.fileName = clean;
+      }
+      if (parsed.data.description !== undefined) {
+        updates.description = parsed.data.description;
+      }
+      if (parsed.data.sortOrder !== undefined) {
+        updates.sortOrder = parsed.data.sortOrder;
+      }
+    }
+
+    deps.dbCtx.db
+      .update(schema.downloadFiles)
+      .set(updates)
+      .where(eq(schema.downloadFiles.id, id))
+      .run();
+
+    const admin = c.get('user')!;
+    writeAudit(deps.dbCtx, admin.id, 'download.update', 'download_file', String(id), {
+      fileName: updates.fileName ?? existing.fileName,
+    });
+
+    const updated = deps.dbCtx.db
+      .select()
+      .from(schema.downloadFiles)
+      .where(eq(schema.downloadFiles.id, id))
+      .get()!;
+
+    return c.json({
+      item: {
+        ...updated,
+        downloadUrl: resolveBlobPaths(deps.storageDir, updated.fileSha256).publicUrlPath,
+        directDownloadPath: `/v1/downloads/${updated.id}/download`,
+      },
+    });
+  });
+
+  router.delete('/downloads/:id', (c) => {
+    const id = Number(c.req.param('id'));
+    if (!Number.isInteger(id) || id <= 0) {
+      return c.json({ error: 'INVALID_ID', message: '非法的资源文件 ID' }, 400);
+    }
+
+    const existing = deps.dbCtx.db
+      .select()
+      .from(schema.downloadFiles)
+      .where(eq(schema.downloadFiles.id, id))
+      .get();
+    if (!existing) {
+      return c.json({ error: 'NOT_FOUND', message: '资源文件不存在' }, 404);
+    }
+
+    deps.dbCtx.db
+      .delete(schema.downloadFiles)
+      .where(eq(schema.downloadFiles.id, id))
+      .run();
+
+    const admin = c.get('user')!;
+    writeAudit(deps.dbCtx, admin.id, 'download.delete', 'download_file', String(id), {
+      fileName: existing.fileName,
     });
 
     return c.json({ deleted: true, id });

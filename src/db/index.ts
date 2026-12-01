@@ -94,6 +94,21 @@ CREATE TABLE IF NOT EXISTS community_likes (
   PRIMARY KEY (user_id, item_id)
 );
 
+CREATE TABLE IF NOT EXISTS download_files (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  file_name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
+  file_sha256 TEXT NOT NULL,
+  file_size INTEGER NOT NULL,
+  downloads_count INTEGER NOT NULL DEFAULT 0,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  uploaded_by INTEGER REFERENCES users(id),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_download_files_sort ON download_files(sort_order, created_at);
+
 CREATE TABLE IF NOT EXISTS audit_logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   actor_id INTEGER NOT NULL REFERENCES users(id),

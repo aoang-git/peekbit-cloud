@@ -136,6 +136,28 @@ export const communityLikes = sqliteTable(
 );
 
 /**
+ * 资源下载文件表（上位机、3D 外壳模型、说明书等）：
+ * 仅管理员可上传、更新与删除，前端展示文件名（含后缀）与文件说明。
+ */
+export const downloadFiles = sqliteTable(
+  'download_files',
+  {
+    id: integer('id').primaryKey({ autoIncrement: true }),
+    fileName: text('file_name').notNull(),
+    description: text('description').notNull().default(''),
+    mimeType: text('mime_type').notNull().default('application/octet-stream'),
+    fileSha256: text('file_sha256').notNull(),
+    fileSize: integer('file_size').notNull(),
+    downloadsCount: integer('downloads_count').notNull().default(0),
+    sortOrder: integer('sort_order').notNull().default(0),
+    uploadedBy: integer('uploaded_by').references(() => users.id),
+    createdAt: integer('created_at').notNull(),
+    updatedAt: integer('updated_at').notNull(),
+  },
+  (t) => [index('idx_download_files_sort').on(t.sortOrder, t.createdAt)],
+);
+
+/**
  * 管理员操作留痕表。
  */
 export const auditLogs = sqliteTable(
