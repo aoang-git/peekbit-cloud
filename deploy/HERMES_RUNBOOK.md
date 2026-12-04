@@ -10,8 +10,9 @@
   - `/srv/peekbit/db/`（SQLite WAL 主库 `peekbit.db`）
   - `/srv/peekbit/storage/`（SHA256 内容寻址 Blob）
   - `/srv/peekbit/studio/`（`peekbit.aoangen.top` 静态前端产物）
+  - `/srv/peekbit/dist/`（`peekbit.aoangen.top/registry/` 与 `/updates/` 静态规则仓库与软件更新分发目录，源码位于 `peekbit-cloud/public-dist/`）
 - **容器名**：`peekbit-api`（仅监听 `127.0.0.1:3000`）
-- **公网路由**：宿主机 `caddy.service`（站点配置 `/etc/caddy/acli.d/sites/peekbit.caddy`）
+- **公网路由**：宿主机 `caddy.service`（站点配置 `/etc/caddy/acli.d/sites/peekbit.caddy`，已关闭 `2019` 管理口，修改配置后使用 `sudo systemctl restart caddy`）
 
 ## 2. 日常巡检命令
 

@@ -1,0 +1,130 @@
+{
+  "schemaVersion": 1,
+  "version": "2026.12.04.1",
+  "updatedAt": "2026-12-04T15:45:00Z",
+  "agents": [
+    {
+      "id": "codex",
+      "label": "Codex",
+      "dotColor": "#FF5B1C",
+      "chipBgColor": "#2A1B14",
+      "chipFgColor": "#FFD7C7",
+      "supportsFileMonitor": true,
+      "description": "OpenAI Codex CLI / Desktop 本地会话监听"
+    },
+    {
+      "id": "claude",
+      "label": "Claude",
+      "dotColor": "#D97706",
+      "chipBgColor": "#2B2114",
+      "chipFgColor": "#FDE68A",
+      "supportsFileMonitor": true,
+      "description": "Anthropic Claude Code 本地会话监听"
+    },
+    {
+      "id": "deepseek",
+      "label": "DeepSeek",
+      "dotColor": "#6366F1",
+      "chipBgColor": "#1B1D36",
+      "chipFgColor": "#C7D2FE",
+      "supportsFileMonitor": true,
+      "description": "DeepSeek DSH 本地会话监听"
+    },
+    {
+      "id": "pi",
+      "label": "Pi Agent",
+      "dotColor": "#EC4899",
+      "chipBgColor": "#2E1726",
+      "chipFgColor": "#FBCFE8",
+      "supportsFileMonitor": true,
+      "description": "Pi Coding Agent 本地会话监听"
+    },
+    {
+      "id": "antigravity",
+      "label": "AGY",
+      "dotColor": "#8B5CF6",
+      "chipBgColor": "#22183A",
+      "chipFgColor": "#EDE9FE",
+      "supportsFileMonitor": true,
+      "description": "Antigravity 本地会话监听"
+    },
+    {
+      "id": "cursor",
+      "label": "Cursor",
+      "dotColor": "#3B82F6",
+      "chipBgColor": "#162133",
+      "chipFgColor": "#BFDBFE",
+      "supportsFileMonitor": false,
+      "description": "通过原生 Hook 插件上报状态"
+    },
+    {
+      "id": "opencode",
+      "label": "OpenCode",
+      "dotColor": "#10B981",
+      "chipBgColor": "#132923",
+      "chipFgColor": "#A7F3D0",
+      "supportsFileMonitor": false,
+      "description": "通过原生 Hook 插件上报状态"
+    },
+    {
+      "id": "cline",
+      "label": "Cline",
+      "dotColor": "#0EA5E9",
+      "chipBgColor": "#132533",
+      "chipFgColor": "#BAE6FD",
+      "supportsFileMonitor": false,
+      "description": "VS Code Cline 插件上报来源"
+    },
+    {
+      "id": "windsurf",
+      "label": "Windsurf",
+      "dotColor": "#14B8A6",
+      "chipBgColor": "#112928",
+      "chipFgColor": "#99F6E4",
+      "supportsFileMonitor": false,
+      "description": "Windsurf Cascade Hook 上报来源"
+    }
+  ],
+  "tagScripts": [
+    {
+      "id": "deepseek-balance",
+      "name": "DeepSeek 账户余额",
+      "description": "定时查询 DeepSeek API 账户可用余额（需填入个人 API Key）",
+      "version": "1.0.0",
+      "intervalSec": 300,
+      "bgColor": "#4F46E5",
+      "fgColor": "#FFFFFF",
+      "minDaemonVersion": "0.1.0",
+      "scriptCode": "// DeepSeek 账户余额查询（请替换下方 API Key）\nfunction main() {\n  const apiKey = \"sk-your-deepseek-key\";\n  if (!apiKey || apiKey === \"sk-your-deepseek-key\") {\n    throw new Error(\"请先在脚本中填入你的 DeepSeek API Key\");\n  }\n  const resp = httpGet(\"https://api.deepseek.com/user/balance\", {\n    Authorization: \"Bearer \" + apiKey,\n    Accept: \"application/json\",\n  });\n  const data = JSON.parse(resp);\n  const info = (data.balance_infos && data.balance_infos[0]) || null;\n  if (!info) return \"DS --\";\n  return \"DS \" + info.total_balance + \" \" + (info.currency || \"CNY\");\n}"
+    },
+    {
+      "id": "usd-cny-rate",
+      "name": "美元兑人民币汇率",
+      "description": "通过公开免密汇率接口获取实时 USD/CNY 汇率",
+      "version": "1.0.0",
+      "intervalSec": 1800,
+      "bgColor": "#0F766E",
+      "fgColor": "#FFFFFF",
+      "minDaemonVersion": "0.1.0",
+      "scriptCode": "// USD/CNY 实时汇率（免 API Key）\nfunction main() {\n  const resp = httpGet(\"https://open.er-api.com/v6/latest/USD\", {\n    Accept: \"application/json\",\n  });\n  const data = JSON.parse(resp);\n  const cny = data && data.rates && data.rates.CNY;\n  if (typeof cny !== \"number\") throw new Error(\"汇率数据异常\");\n  return \"USD \" + cny.toFixed(2);\n}"
+    },
+    {
+      "id": "btc-price",
+      "name": "BTC 实时价格",
+      "description": "获取比特币美元实时行情（Binance 公开接口）",
+      "version": "1.0.0",
+      "intervalSec": 60,
+      "bgColor": "#D97706",
+      "fgColor": "#FFFFFF",
+      "minDaemonVersion": "0.1.0",
+      "scriptCode": "// BTC/USDT 实时行情\nfunction main() {\n  const resp = httpGet(\"https://api.binance.com/api/v3/ticker/price?symbol=BTCUSDT\", {\n    Accept: \"application/json\",\n  });\n  const data = JSON.parse(resp);\n  const price = Number(data && data.price);\n  if (!Number.isFinite(price)) throw new Error(\"行情解析失败\");\n  return \"BTC $\" + Math.round(price).toLocaleString();\n}"
+    }
+  ],
+  "updates": {
+    "daemonVersion": "0.1.0",
+    "daemonUrl": "https://peekbit.aoangen.top/updates/daemon/latest.json",
+    "runtimeVersion": "0.3.0",
+    "runtimeUrl": "https://peekbit.aoangen.top/updates/runtime/latest.json",
+    "notes": ""
+  }
+}
