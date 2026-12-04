@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "version": "2026.12.04.1",
-  "updatedAt": "2026-12-04T15:45:00Z",
+  "version": "2026.12.05.1",
+  "updatedAt": "2026-12-04T16:13:00Z",
   "agents": [
     {
       "id": "codex",
@@ -49,13 +49,22 @@
       "description": "Antigravity 本地会话监听"
     },
     {
+      "id": "grok",
+      "label": "Grok Build",
+      "dotColor": "#18181B",
+      "chipBgColor": "#1E222B",
+      "chipFgColor": "#F4F4F5",
+      "supportsFileMonitor": false,
+      "description": "Grok Build（原 Cursor）桌面端与 CLI Hook 上报来源"
+    },
+    {
       "id": "cursor",
       "label": "Cursor",
       "dotColor": "#3B82F6",
       "chipBgColor": "#162133",
       "chipFgColor": "#BFDBFE",
       "supportsFileMonitor": false,
-      "description": "通过原生 Hook 插件上报状态"
+      "description": "原 Cursor（已更名为 Grok Build，保留兼容旧版 Hook）"
     },
     {
       "id": "opencode",
