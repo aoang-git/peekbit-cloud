@@ -19,3 +19,9 @@ npm ci
 npm run check
 npm run dev
 ```
+
+## 部署与发布
+
+- **API**：push `main` 触发 GitHub Actions 测试、构建 `linux/amd64` 镜像推送到 `ghcr.io/aoang-git/peekbit-cloud:latest`，再 SSH 到服务器执行 `docker compose pull api && up -d`。
+- **静态分发**：`public-dist/registry/` 与 `public-dist/updates/runtime/` 仍为手动 `scp`；`public-dist/updates/daemon/` 由 `peekbit-daemon` release workflow 独占，**禁止整目录同步**（会回退线上 `latest.json`）。
+- 运维细节见 [`deploy/HERMES_RUNBOOK.md`](./deploy/HERMES_RUNBOOK.md)，发布规则见 [`../peekbit-spec/docs/RELEASE_AND_UPDATE.md`](../peekbit-spec/docs/RELEASE_AND_UPDATE.md)。
