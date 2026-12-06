@@ -9,6 +9,42 @@ interface StoredDownloadImage {
   mimeType: string;
 }
 
+export interface StoredDownloadLink {
+  label: string;
+  url: string;
+}
+
+export function parseDownloadLinks(row: {
+  linksJson?: string | null;
+  websiteUrl?: string | null;
+  githubUrl?: string | null;
+}): StoredDownloadLink[] {
+  if (row.linksJson) {
+    try {
+      const parsed = JSON.parse(row.linksJson);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed
+          .filter(
+            (x): x is StoredDownloadLink =>
+              Boolean(x) &&
+              typeof x === 'object' &&
+              typeof (x as StoredDownloadLink).label === 'string' &&
+              (x as StoredDownloadLink).label.trim().length > 0 &&
+              typeof (x as StoredDownloadLink).url === 'string' &&
+              (x as StoredDownloadLink).url.trim().length > 0,
+          )
+          .map((x) => ({ label: x.label.trim(), url: x.url.trim() }));
+      }
+    } catch {
+      // ignore malformed json
+    }
+  }
+  const fallback: StoredDownloadLink[] = [];
+  if (row.websiteUrl?.trim()) fallback.push({ label: '官网', url: row.websiteUrl.trim() });
+  if (row.githubUrl?.trim()) fallback.push({ label: 'GitHub', url: row.githubUrl.trim() });
+  return fallback;
+}
+
 export function parseDownloadImagesJson(raw: string | null | undefined): StoredDownloadImage[] {
   if (!raw) return [];
   try {
@@ -70,6 +106,7 @@ export function createDownloadRoutes(deps: {
       fileSize: row.fileSize,
       websiteUrl: row.websiteUrl,
       githubUrl: row.githubUrl,
+      links: parseDownloadLinks(row),
       images: formatDownloadImages(deps.storageDir, row.id, row.imagesJson),
       downloadsCount: row.downloadsCount,
       sortOrder: row.sortOrder,

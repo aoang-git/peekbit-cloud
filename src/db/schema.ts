@@ -150,6 +150,7 @@ export const downloadFiles = sqliteTable(
     fileSize: integer('file_size').notNull(),
     websiteUrl: text('website_url').notNull().default(''),
     githubUrl: text('github_url').notNull().default(''),
+    linksJson: text('links_json').notNull().default('[]'),
     imagesJson: text('images_json').notNull().default('[]'),
     downloadsCount: integer('downloads_count').notNull().default(0),
     sortOrder: integer('sort_order').notNull().default(0),

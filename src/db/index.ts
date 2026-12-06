@@ -103,6 +103,7 @@ CREATE TABLE IF NOT EXISTS download_files (
   file_size INTEGER NOT NULL,
   website_url TEXT NOT NULL DEFAULT '',
   github_url TEXT NOT NULL DEFAULT '',
+  links_json TEXT NOT NULL DEFAULT '[]',
   images_json TEXT NOT NULL DEFAULT '[]',
   downloads_count INTEGER NOT NULL DEFAULT 0,
   sort_order INTEGER NOT NULL DEFAULT 0,
@@ -146,6 +147,9 @@ export function openDatabase(dbPath: string): DatabaseContext {
   }
   if (!dlCols.has('github_url')) {
     sqlite.exec("ALTER TABLE download_files ADD COLUMN github_url TEXT NOT NULL DEFAULT ''");
+  }
+  if (!dlCols.has('links_json')) {
+    sqlite.exec("ALTER TABLE download_files ADD COLUMN links_json TEXT NOT NULL DEFAULT '[]'");
   }
   if (!dlCols.has('images_json')) {
     sqlite.exec("ALTER TABLE download_files ADD COLUMN images_json TEXT NOT NULL DEFAULT '[]'");

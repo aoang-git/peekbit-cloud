@@ -5,7 +5,12 @@ import type { DatabaseContext } from '../db/index.js';
 import * as schema from '../db/schema.js';
 import { requireAdmin, type AuthVariables } from '../middleware/auth.js';
 import { resolveBlobPaths, saveContentBlob } from '../services/storage.js';
-import { formatDownloadImages, parseDownloadImagesJson } from './downloads.js';
+import {
+  formatDownloadImages,
+  parseDownloadImagesJson,
+  parseDownloadLinks,
+  type StoredDownloadLink,
+} from './downloads.js';
 import { hashPassword } from '../services/password.js';
 import { getBoardSpec } from '../validators/boards.js';
 import { parseAndValidateUfs2 } from '../validators/ufs2.js';
@@ -14,6 +19,7 @@ const MAX_UFS2_UPLOAD_BYTES = 1024 * 1024; // 1 MiB
 const MAX_DOWNLOAD_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB
 const MAX_DOWNLOAD_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MiB
 const MAX_DOWNLOAD_IMAGES = 6;
+const MAX_DOWNLOAD_LINKS = 8;
 const ALLOWED_IMAGE_MIME_TYPES = new Set([
   'image/png',
   'image/jpeg',
@@ -33,6 +39,35 @@ function sanitizeOptionalHttpUrl(raw: string): string | null {
   }
 }
 
+function sanitizeDownloadLinks(
+  raw: unknown,
+): { ok: true; links: StoredDownloadLink[] } | { ok: false; message: string } {
+  if (!Array.isArray(raw)) {
+    return { ok: false, message: '跳转链接格式无效' };
+  }
+  const result: StoredDownloadLink[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object') {
+      return { ok: false, message: '跳转链接项格式无效' };
+    }
+    const label = String((entry as { label?: unknown }).label ?? '').trim().slice(0, 40);
+    const urlRaw = String((entry as { url?: unknown }).url ?? '').trim();
+    if (!label && !urlRaw) continue;
+    if (!label || !urlRaw) {
+      return { ok: false, message: '请同时填写链接名称与链接地址' };
+    }
+    const cleanUrl = sanitizeOptionalHttpUrl(urlRaw);
+    if (!cleanUrl) {
+      return { ok: false, message: `链接「${label}」的地址必须为合法的 http/https 地址` };
+    }
+    result.push({ label, url: cleanUrl });
+    if (result.length > MAX_DOWNLOAD_LINKS) {
+      return { ok: false, message: `最多添加 ${MAX_DOWNLOAD_LINKS} 个跳转链接` };
+    }
+  }
+  return { ok: true, links: result };
+}
+
 function sanitizeDownloadFileName(raw: string): string {
   const base = raw.trim().replace(/^.*[/\\]/, '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
   return base.slice(0, 160);
@@ -43,6 +78,15 @@ const PatchDownloadFileSchema = z.object({
   description: z.string().trim().max(300).optional(),
   websiteUrl: z.string().trim().max(500).optional(),
   githubUrl: z.string().trim().max(500).optional(),
+  links: z
+    .array(
+      z.object({
+        label: z.string().max(40),
+        url: z.string().max(500),
+      }),
+    )
+    .max(MAX_DOWNLOAD_LINKS)
+    .optional(),
   sortOrder: z.number().int().min(0).max(1000).optional(),
 });
 
@@ -830,6 +874,7 @@ export function createAdminRoutes(deps: {
 
     const items = rows.map((row) => ({
       ...row,
+      links: parseDownloadLinks(row),
       images: formatDownloadImages(deps.storageDir, row.id, row.imagesJson),
       downloadUrl: resolveBlobPaths(deps.storageDir, row.fileSha256).publicUrlPath,
       directDownloadPath: `/v1/downloads/${row.id}/download`,
@@ -870,13 +915,30 @@ export function createAdminRoutes(deps: {
     }
 
     const description = String(formData.get('description') ?? '').trim().slice(0, 300);
-    const websiteUrl = sanitizeOptionalHttpUrl(String(formData.get('websiteUrl') ?? ''));
-    if (websiteUrl === null) {
-      return c.json({ error: 'INVALID_WEBSITE_URL', message: '官网链接必须为合法的 http/https 地址' }, 400);
-    }
-    const githubUrl = sanitizeOptionalHttpUrl(String(formData.get('githubUrl') ?? ''));
-    if (githubUrl === null) {
-      return c.json({ error: 'INVALID_GITHUB_URL', message: 'GitHub 地址必须为合法的 http/https 地址' }, 400);
+    let storedLinks: StoredDownloadLink[] = [];
+    if (formData.has('links')) {
+      let parsedLinksRaw: unknown;
+      try {
+        parsedLinksRaw = JSON.parse(String(formData.get('links') ?? '[]'));
+      } catch {
+        return c.json({ error: 'INVALID_LINKS', message: '跳转链接参数格式无效' }, 400);
+      }
+      const checked = sanitizeDownloadLinks(parsedLinksRaw);
+      if (!checked.ok) {
+        return c.json({ error: 'INVALID_LINKS', message: checked.message }, 400);
+      }
+      storedLinks = checked.links;
+    } else {
+      const websiteUrl = sanitizeOptionalHttpUrl(String(formData.get('websiteUrl') ?? ''));
+      if (websiteUrl === null) {
+        return c.json({ error: 'INVALID_WEBSITE_URL', message: '官网链接必须为合法的 http/https 地址' }, 400);
+      }
+      const githubUrl = sanitizeOptionalHttpUrl(String(formData.get('githubUrl') ?? ''));
+      if (githubUrl === null) {
+        return c.json({ error: 'INVALID_GITHUB_URL', message: 'GitHub 地址必须为合法的 http/https 地址' }, 400);
+      }
+      if (websiteUrl) storedLinks.push({ label: '官网', url: websiteUrl });
+      if (githubUrl) storedLinks.push({ label: 'GitHub', url: githubUrl });
     }
 
     const imageEntries: File[] = [];
@@ -930,8 +992,9 @@ export function createAdminRoutes(deps: {
         mimeType: fileEntry.type || 'application/octet-stream',
         fileSha256: stored.sha256,
         fileSize: stored.size,
-        websiteUrl,
-        githubUrl,
+        websiteUrl: '',
+        githubUrl: '',
+        linksJson: JSON.stringify(storedLinks),
         imagesJson: JSON.stringify(storedImages),
         downloadsCount: 0,
         sortOrder,
@@ -951,6 +1014,7 @@ export function createAdminRoutes(deps: {
       {
         item: {
           ...inserted,
+          links: parseDownloadLinks(inserted),
           images: formatDownloadImages(deps.storageDir, inserted.id, inserted.imagesJson),
           downloadUrl: stored.publicUrlPath,
           directDownloadPath: `/v1/downloads/${inserted.id}/download`,
@@ -1017,19 +1081,35 @@ export function createAdminRoutes(deps: {
       if (formData.has('description')) {
         updates.description = String(formData.get('description') ?? '').trim().slice(0, 300);
       }
-      if (formData.has('websiteUrl')) {
-        const cleanUrl = sanitizeOptionalHttpUrl(String(formData.get('websiteUrl') ?? ''));
-        if (cleanUrl === null) {
-          return c.json({ error: 'INVALID_WEBSITE_URL', message: '官网链接必须为合法的 http/https 地址' }, 400);
+      if (formData.has('links')) {
+        let parsedLinksRaw: unknown;
+        try {
+          parsedLinksRaw = JSON.parse(String(formData.get('links') ?? '[]'));
+        } catch {
+          return c.json({ error: 'INVALID_LINKS', message: '跳转链接参数格式无效' }, 400);
         }
-        updates.websiteUrl = cleanUrl;
-      }
-      if (formData.has('githubUrl')) {
-        const cleanUrl = sanitizeOptionalHttpUrl(String(formData.get('githubUrl') ?? ''));
-        if (cleanUrl === null) {
-          return c.json({ error: 'INVALID_GITHUB_URL', message: 'GitHub 地址必须为合法的 http/https 地址' }, 400);
+        const checked = sanitizeDownloadLinks(parsedLinksRaw);
+        if (!checked.ok) {
+          return c.json({ error: 'INVALID_LINKS', message: checked.message }, 400);
         }
-        updates.githubUrl = cleanUrl;
+        updates.linksJson = JSON.stringify(checked.links);
+        updates.websiteUrl = '';
+        updates.githubUrl = '';
+      } else {
+        if (formData.has('websiteUrl')) {
+          const cleanUrl = sanitizeOptionalHttpUrl(String(formData.get('websiteUrl') ?? ''));
+          if (cleanUrl === null) {
+            return c.json({ error: 'INVALID_WEBSITE_URL', message: '官网链接必须为合法的 http/https 地址' }, 400);
+          }
+          updates.websiteUrl = cleanUrl;
+        }
+        if (formData.has('githubUrl')) {
+          const cleanUrl = sanitizeOptionalHttpUrl(String(formData.get('githubUrl') ?? ''));
+          if (cleanUrl === null) {
+            return c.json({ error: 'INVALID_GITHUB_URL', message: 'GitHub 地址必须为合法的 http/https 地址' }, 400);
+          }
+          updates.githubUrl = cleanUrl;
+        }
       }
 
       const newImageEntries: File[] = [];
@@ -1045,8 +1125,17 @@ export function createAdminRoutes(deps: {
           try {
             const parsedKeep = JSON.parse(String(formData.get('keepImageSha256s') ?? '[]'));
             if (Array.isArray(parsedKeep)) {
-              const keepSet = new Set(parsedKeep.map((s) => String(s)));
-              keptImages = currentImages.filter((img) => keepSet.has(img.sha256));
+              const bySha = new Map(currentImages.map((img) => [img.sha256, img]));
+              const seen = new Set<string>();
+              keptImages = [];
+              for (const shaRaw of parsedKeep) {
+                const sha = String(shaRaw);
+                const found = bySha.get(sha);
+                if (found && !seen.has(sha)) {
+                  seen.add(sha);
+                  keptImages.push(found);
+                }
+              }
             }
           } catch {
             return c.json({ error: 'INVALID_KEEP_IMAGES', message: '保留图片参数格式无效' }, 400);
@@ -1113,19 +1202,29 @@ export function createAdminRoutes(deps: {
       if (parsed.data.description !== undefined) {
         updates.description = parsed.data.description;
       }
-      if (parsed.data.websiteUrl !== undefined) {
-        const cleanUrl = sanitizeOptionalHttpUrl(parsed.data.websiteUrl);
-        if (cleanUrl === null) {
-          return c.json({ error: 'INVALID_WEBSITE_URL', message: '官网链接必须为合法的 http/https 地址' }, 400);
+      if (parsed.data.links !== undefined) {
+        const checked = sanitizeDownloadLinks(parsed.data.links);
+        if (!checked.ok) {
+          return c.json({ error: 'INVALID_LINKS', message: checked.message }, 400);
         }
-        updates.websiteUrl = cleanUrl;
-      }
-      if (parsed.data.githubUrl !== undefined) {
-        const cleanUrl = sanitizeOptionalHttpUrl(parsed.data.githubUrl);
-        if (cleanUrl === null) {
-          return c.json({ error: 'INVALID_GITHUB_URL', message: 'GitHub 地址必须为合法的 http/https 地址' }, 400);
+        updates.linksJson = JSON.stringify(checked.links);
+        updates.websiteUrl = '';
+        updates.githubUrl = '';
+      } else {
+        if (parsed.data.websiteUrl !== undefined) {
+          const cleanUrl = sanitizeOptionalHttpUrl(parsed.data.websiteUrl);
+          if (cleanUrl === null) {
+            return c.json({ error: 'INVALID_WEBSITE_URL', message: '官网链接必须为合法的 http/https 地址' }, 400);
+          }
+          updates.websiteUrl = cleanUrl;
         }
-        updates.githubUrl = cleanUrl;
+        if (parsed.data.githubUrl !== undefined) {
+          const cleanUrl = sanitizeOptionalHttpUrl(parsed.data.githubUrl);
+          if (cleanUrl === null) {
+            return c.json({ error: 'INVALID_GITHUB_URL', message: 'GitHub 地址必须为合法的 http/https 地址' }, 400);
+          }
+          updates.githubUrl = cleanUrl;
+        }
       }
       if (parsed.data.sortOrder !== undefined) {
         updates.sortOrder = parsed.data.sortOrder;
@@ -1152,6 +1251,7 @@ export function createAdminRoutes(deps: {
     return c.json({
       item: {
         ...updated,
+        links: parseDownloadLinks(updated),
         images: formatDownloadImages(deps.storageDir, updated.id, updated.imagesJson),
         downloadUrl: resolveBlobPaths(deps.storageDir, updated.fileSha256).publicUrlPath,
         directDownloadPath: `/v1/downloads/${updated.id}/download`,
