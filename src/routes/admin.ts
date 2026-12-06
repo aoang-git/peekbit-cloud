@@ -5,12 +5,33 @@ import type { DatabaseContext } from '../db/index.js';
 import * as schema from '../db/schema.js';
 import { requireAdmin, type AuthVariables } from '../middleware/auth.js';
 import { resolveBlobPaths, saveContentBlob } from '../services/storage.js';
+import { formatDownloadImages, parseDownloadImagesJson } from './downloads.js';
 import { hashPassword } from '../services/password.js';
 import { getBoardSpec } from '../validators/boards.js';
 import { parseAndValidateUfs2 } from '../validators/ufs2.js';
 
 const MAX_UFS2_UPLOAD_BYTES = 1024 * 1024; // 1 MiB
 const MAX_DOWNLOAD_UPLOAD_BYTES = 50 * 1024 * 1024; // 50 MiB
+const MAX_DOWNLOAD_IMAGE_BYTES = 5 * 1024 * 1024; // 5 MiB
+const MAX_DOWNLOAD_IMAGES = 6;
+const ALLOWED_IMAGE_MIME_TYPES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+]);
+
+function sanitizeOptionalHttpUrl(raw: string): string | null {
+  const trimmed = raw.trim().slice(0, 500);
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
 
 function sanitizeDownloadFileName(raw: string): string {
   const base = raw.trim().replace(/^.*[/\\]/, '').replace(/[<>:"/\\|?*\x00-\x1f]/g, '_');
@@ -20,6 +41,8 @@ function sanitizeDownloadFileName(raw: string): string {
 const PatchDownloadFileSchema = z.object({
   fileName: z.string().trim().min(1).max(160).optional(),
   description: z.string().trim().max(300).optional(),
+  websiteUrl: z.string().trim().max(500).optional(),
+  githubUrl: z.string().trim().max(500).optional(),
   sortOrder: z.number().int().min(0).max(1000).optional(),
 });
 
@@ -807,6 +830,7 @@ export function createAdminRoutes(deps: {
 
     const items = rows.map((row) => ({
       ...row,
+      images: formatDownloadImages(deps.storageDir, row.id, row.imagesJson),
       downloadUrl: resolveBlobPaths(deps.storageDir, row.fileSha256).publicUrlPath,
       directDownloadPath: `/v1/downloads/${row.id}/download`,
     }));
@@ -846,6 +870,47 @@ export function createAdminRoutes(deps: {
     }
 
     const description = String(formData.get('description') ?? '').trim().slice(0, 300);
+    const websiteUrl = sanitizeOptionalHttpUrl(String(formData.get('websiteUrl') ?? ''));
+    if (websiteUrl === null) {
+      return c.json({ error: 'INVALID_WEBSITE_URL', message: '官网链接必须为合法的 http/https 地址' }, 400);
+    }
+    const githubUrl = sanitizeOptionalHttpUrl(String(formData.get('githubUrl') ?? ''));
+    if (githubUrl === null) {
+      return c.json({ error: 'INVALID_GITHUB_URL', message: 'GitHub 地址必须为合法的 http/https 地址' }, 400);
+    }
+
+    const imageEntries: File[] = [];
+    for (const entry of formData.getAll('images')) {
+      if (entry instanceof File && entry.size > 0) {
+        imageEntries.push(entry);
+      }
+    }
+    if (imageEntries.length > MAX_DOWNLOAD_IMAGES) {
+      return c.json(
+        { error: 'TOO_MANY_IMAGES', message: `最多上传 ${MAX_DOWNLOAD_IMAGES} 张附加图片` },
+        400,
+      );
+    }
+    const storedImages: Array<{ sha256: string; mimeType: string }> = [];
+    for (const imgFile of imageEntries) {
+      if (imgFile.size > MAX_DOWNLOAD_IMAGE_BYTES) {
+        return c.json(
+          { error: 'IMAGE_TOO_LARGE', message: '单张附加图片不能超过 5 MB' },
+          413,
+        );
+      }
+      const mime = imgFile.type || 'image/png';
+      if (!ALLOWED_IMAGE_MIME_TYPES.has(mime)) {
+        return c.json(
+          { error: 'INVALID_IMAGE_TYPE', message: '附加图片仅支持 PNG / JPG / WebP / GIF 格式' },
+          400,
+        );
+      }
+      const imgBytes = new Uint8Array(await imgFile.arrayBuffer());
+      const storedImg = saveContentBlob(deps.storageDir, imgBytes);
+      storedImages.push({ sha256: storedImg.sha256, mimeType: mime });
+    }
+
     const sortOrderRaw = Number(formData.get('sortOrder') ?? 0);
     const sortOrder =
       Number.isInteger(sortOrderRaw) && sortOrderRaw >= 0 && sortOrderRaw <= 1000
@@ -865,6 +930,9 @@ export function createAdminRoutes(deps: {
         mimeType: fileEntry.type || 'application/octet-stream',
         fileSha256: stored.sha256,
         fileSize: stored.size,
+        websiteUrl,
+        githubUrl,
+        imagesJson: JSON.stringify(storedImages),
         downloadsCount: 0,
         sortOrder,
         uploadedBy: admin.id,
@@ -883,6 +951,7 @@ export function createAdminRoutes(deps: {
       {
         item: {
           ...inserted,
+          images: formatDownloadImages(deps.storageDir, inserted.id, inserted.imagesJson),
           downloadUrl: stored.publicUrlPath,
           directDownloadPath: `/v1/downloads/${inserted.id}/download`,
         },
@@ -948,6 +1017,69 @@ export function createAdminRoutes(deps: {
       if (formData.has('description')) {
         updates.description = String(formData.get('description') ?? '').trim().slice(0, 300);
       }
+      if (formData.has('websiteUrl')) {
+        const cleanUrl = sanitizeOptionalHttpUrl(String(formData.get('websiteUrl') ?? ''));
+        if (cleanUrl === null) {
+          return c.json({ error: 'INVALID_WEBSITE_URL', message: '官网链接必须为合法的 http/https 地址' }, 400);
+        }
+        updates.websiteUrl = cleanUrl;
+      }
+      if (formData.has('githubUrl')) {
+        const cleanUrl = sanitizeOptionalHttpUrl(String(formData.get('githubUrl') ?? ''));
+        if (cleanUrl === null) {
+          return c.json({ error: 'INVALID_GITHUB_URL', message: 'GitHub 地址必须为合法的 http/https 地址' }, 400);
+        }
+        updates.githubUrl = cleanUrl;
+      }
+
+      const newImageEntries: File[] = [];
+      for (const entry of formData.getAll('images')) {
+        if (entry instanceof File && entry.size > 0) {
+          newImageEntries.push(entry);
+        }
+      }
+      if (formData.has('keepImageSha256s') || newImageEntries.length > 0) {
+        const currentImages = parseDownloadImagesJson(existing.imagesJson);
+        let keptImages = currentImages;
+        if (formData.has('keepImageSha256s')) {
+          try {
+            const parsedKeep = JSON.parse(String(formData.get('keepImageSha256s') ?? '[]'));
+            if (Array.isArray(parsedKeep)) {
+              const keepSet = new Set(parsedKeep.map((s) => String(s)));
+              keptImages = currentImages.filter((img) => keepSet.has(img.sha256));
+            }
+          } catch {
+            return c.json({ error: 'INVALID_KEEP_IMAGES', message: '保留图片参数格式无效' }, 400);
+          }
+        }
+        if (keptImages.length + newImageEntries.length > MAX_DOWNLOAD_IMAGES) {
+          return c.json(
+            { error: 'TOO_MANY_IMAGES', message: `最多保留 ${MAX_DOWNLOAD_IMAGES} 张附加图片` },
+            400,
+          );
+        }
+        const merged = [...keptImages];
+        for (const imgFile of newImageEntries) {
+          if (imgFile.size > MAX_DOWNLOAD_IMAGE_BYTES) {
+            return c.json(
+              { error: 'IMAGE_TOO_LARGE', message: '单张附加图片不能超过 5 MB' },
+              413,
+            );
+          }
+          const mime = imgFile.type || 'image/png';
+          if (!ALLOWED_IMAGE_MIME_TYPES.has(mime)) {
+            return c.json(
+              { error: 'INVALID_IMAGE_TYPE', message: '附加图片仅支持 PNG / JPG / WebP / GIF 格式' },
+              400,
+            );
+          }
+          const imgBytes = new Uint8Array(await imgFile.arrayBuffer());
+          const storedImg = saveContentBlob(deps.storageDir, imgBytes);
+          merged.push({ sha256: storedImg.sha256, mimeType: mime });
+        }
+        updates.imagesJson = JSON.stringify(merged);
+      }
+
       if (formData.has('sortOrder')) {
         const s = Number(formData.get('sortOrder'));
         if (Number.isInteger(s) && s >= 0 && s <= 1000) {
@@ -981,6 +1113,20 @@ export function createAdminRoutes(deps: {
       if (parsed.data.description !== undefined) {
         updates.description = parsed.data.description;
       }
+      if (parsed.data.websiteUrl !== undefined) {
+        const cleanUrl = sanitizeOptionalHttpUrl(parsed.data.websiteUrl);
+        if (cleanUrl === null) {
+          return c.json({ error: 'INVALID_WEBSITE_URL', message: '官网链接必须为合法的 http/https 地址' }, 400);
+        }
+        updates.websiteUrl = cleanUrl;
+      }
+      if (parsed.data.githubUrl !== undefined) {
+        const cleanUrl = sanitizeOptionalHttpUrl(parsed.data.githubUrl);
+        if (cleanUrl === null) {
+          return c.json({ error: 'INVALID_GITHUB_URL', message: 'GitHub 地址必须为合法的 http/https 地址' }, 400);
+        }
+        updates.githubUrl = cleanUrl;
+      }
       if (parsed.data.sortOrder !== undefined) {
         updates.sortOrder = parsed.data.sortOrder;
       }
@@ -1006,6 +1152,7 @@ export function createAdminRoutes(deps: {
     return c.json({
       item: {
         ...updated,
+        images: formatDownloadImages(deps.storageDir, updated.id, updated.imagesJson),
         downloadUrl: resolveBlobPaths(deps.storageDir, updated.fileSha256).publicUrlPath,
         directDownloadPath: `/v1/downloads/${updated.id}/download`,
       },

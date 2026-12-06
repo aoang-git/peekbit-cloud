@@ -4,6 +4,42 @@ import type { DatabaseContext } from '../db/index.js';
 import * as schema from '../db/schema.js';
 import { readContentBlob, resolveBlobPaths } from '../services/storage.js';
 
+interface StoredDownloadImage {
+  sha256: string;
+  mimeType: string;
+}
+
+export function parseDownloadImagesJson(raw: string | null | undefined): StoredDownloadImage[] {
+  if (!raw) return [];
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (x): x is StoredDownloadImage =>
+        Boolean(x) &&
+        typeof x === 'object' &&
+        typeof (x as StoredDownloadImage).sha256 === 'string' &&
+        (x as StoredDownloadImage).sha256.length > 0 &&
+        typeof (x as StoredDownloadImage).mimeType === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function formatDownloadImages(
+  storageDir: string,
+  downloadId: number,
+  imagesJson: string | null | undefined,
+) {
+  return parseDownloadImagesJson(imagesJson).map((img) => ({
+    sha256: img.sha256,
+    mimeType: img.mimeType,
+    url: resolveBlobPaths(storageDir, img.sha256).publicUrlPath,
+    directPath: `/v1/downloads/${downloadId}/images/${img.sha256}`,
+  }));
+}
+
 function sanitizeAsciiFallback(fileName: string): string {
   const ascii = fileName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
   return ascii || 'download.bin';
@@ -32,6 +68,9 @@ export function createDownloadRoutes(deps: {
       mimeType: row.mimeType,
       fileSha256: row.fileSha256,
       fileSize: row.fileSize,
+      websiteUrl: row.websiteUrl,
+      githubUrl: row.githubUrl,
+      images: formatDownloadImages(deps.storageDir, row.id, row.imagesJson),
       downloadsCount: row.downloadsCount,
       sortOrder: row.sortOrder,
       downloadUrl: resolveBlobPaths(deps.storageDir, row.fileSha256).publicUrlPath,
@@ -85,6 +124,49 @@ export function createDownloadRoutes(deps: {
         'Content-Length': String(blob.byteLength),
         'Content-Disposition': `attachment; filename="${fallbackName}"; filename*=UTF-8''${encodedName}`,
         'Cache-Control': 'no-cache',
+      },
+    });
+  });
+
+  /**
+   * 资源附加图片（实物图、二维码等）读取端点。
+   */
+  router.get('/downloads/:id/images/:sha256', (c) => {
+    const id = Number(c.req.param('id'));
+    const sha256 = c.req.param('sha256')?.trim() ?? '';
+    if (!Number.isInteger(id) || id <= 0 || !/^[a-f0-9]{64}$/i.test(sha256)) {
+      return c.json({ error: 'INVALID_PARAMS', message: '非法的图片参数' }, 400);
+    }
+
+    const item = deps.dbCtx.db
+      .select({ imagesJson: schema.downloadFiles.imagesJson })
+      .from(schema.downloadFiles)
+      .where(eq(schema.downloadFiles.id, id))
+      .get();
+
+    if (!item) {
+      return c.json({ error: 'NOT_FOUND', message: '资源文件不存在' }, 404);
+    }
+
+    const matched = parseDownloadImagesJson(item.imagesJson).find(
+      (img) => img.sha256.toLowerCase() === sha256.toLowerCase(),
+    );
+    if (!matched) {
+      return c.json({ error: 'IMAGE_NOT_FOUND', message: '图片不存在' }, 404);
+    }
+
+    const blob = readContentBlob(deps.storageDir, matched.sha256);
+    if (!blob) {
+      return c.json({ error: 'BLOB_MISSING', message: '图片实体缺失' }, 404);
+    }
+
+    return new Response(new Uint8Array(blob), {
+      status: 200,
+      headers: {
+        'Content-Type': matched.mimeType || 'image/png',
+        'Content-Length': String(blob.byteLength),
+        ETag: `"${matched.sha256}"`,
+        'Cache-Control': 'public, max-age=31536000, immutable',
       },
     });
   });

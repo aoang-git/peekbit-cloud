@@ -101,6 +101,9 @@ CREATE TABLE IF NOT EXISTS download_files (
   mime_type TEXT NOT NULL DEFAULT 'application/octet-stream',
   file_sha256 TEXT NOT NULL,
   file_size INTEGER NOT NULL,
+  website_url TEXT NOT NULL DEFAULT '',
+  github_url TEXT NOT NULL DEFAULT '',
+  images_json TEXT NOT NULL DEFAULT '[]',
   downloads_count INTEGER NOT NULL DEFAULT 0,
   sort_order INTEGER NOT NULL DEFAULT 0,
   uploaded_by INTEGER REFERENCES users(id),
@@ -131,6 +134,22 @@ export function openDatabase(dbPath: string): DatabaseContext {
   sqlite.pragma('foreign_keys = ON');
   sqlite.pragma('busy_timeout = 5000');
   sqlite.exec(BOOTSTRAP_DDL);
+
+  // 幂等补齐 download_files 新增可选列（兼容已有数据库）
+  const dlCols = new Set(
+    (sqlite.prepare('PRAGMA table_info(download_files)').all() as Array<{ name: string }>).map(
+      (col) => col.name,
+    ),
+  );
+  if (!dlCols.has('website_url')) {
+    sqlite.exec("ALTER TABLE download_files ADD COLUMN website_url TEXT NOT NULL DEFAULT ''");
+  }
+  if (!dlCols.has('github_url')) {
+    sqlite.exec("ALTER TABLE download_files ADD COLUMN github_url TEXT NOT NULL DEFAULT ''");
+  }
+  if (!dlCols.has('images_json')) {
+    sqlite.exec("ALTER TABLE download_files ADD COLUMN images_json TEXT NOT NULL DEFAULT '[]'");
+  }
 
   const db = drizzle(sqlite, { schema });
   return {
