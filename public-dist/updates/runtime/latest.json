@@ -1,6 +1,11 @@
 {
-  "version": "0.3.0",
-  "notes": "Agent_Status_Runtime v0.3",
-  "pub_date": "2026-12-04T15:45:00Z",
-  "platforms": {}
+    "version":  "0.3.0",
+    "notes":  "Agent_Status_Runtime v0.3.0",
+    "pub_date":  "2026-12-05T13:22:19Z",
+    "platforms":  {
+                      "windows-x86_64":  {
+                                             "url":  "https://peekbit.aoangen.top/updates/runtime/releases/v0.3.0/agent-status-setup.exe",
+                                             "sha256":  "8c62786188e93ce15d9bce32bab64d5d6b258e625c5ef8c6b2cc3227eb432f54"
+                                         }
+                  }
 }

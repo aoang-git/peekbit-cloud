@@ -1,6 +1,11 @@
 {
-  "version": "0.1.0",
-  "notes": "Initial PeekBit Daemon release",
-  "pub_date": "2026-12-04T15:45:00Z",
-  "platforms": {}
+    "version":  "0.1.2",
+    "notes":  "v0.1.2：内置表情/图标按固件算法复刻预览并分类、版本号与更新入口合并、配置备份可选路径、字库点击复制、自定义标签命名、窗口自由拖动、在线脚本 httpGet/main 兼容",
+    "pub_date":  "2026-12-05T16:17:55Z",
+    "platforms":  {
+                      "windows-x86_64":  {
+                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUNm9NTFpnZmJna2ltYUFxOVJlT1FuckNOakt1bW4xTjUzM21RVy9PakN0bHNtTGZJbFJXUG1hZ0FVV1FOc2FHMnhFSVVuSmJhdHE2d0I0dWN6bFBPcFFra2R2R1YxU3dZPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk2NDg3NDc1CWZpbGU6UGVla0JpdCBEYWVtb25fMC4xLjJfeDY0LXNldHVwLmV4ZQl2ZXJzaW9uOjAuMS4yCmhGSXR5TS9YM041aExrSktoTytLVUMrUGE0aGUwZVk5TUp0d3ArQ2VxSGtwMjhUZ3Njb3c4cWUzWnhBY3NJUWpXQXpyZGVRNlViWXYyazVKTkpzWENBPT0K",
+                                             "url":  "https://peekbit.aoangen.top/updates/daemon/releases/v0.1.2/peekbit-daemon_0.1.2_x64-setup.exe"
+                                         }
+                  }
 }
